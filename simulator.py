@@ -3,22 +3,38 @@ import mne
 import numpy as np
 from scipy.signal import welch
 
+#def load_eeg_file(file_path: str, l_freq: float = 1.0, h_freq: float = 40.0):
+#    """Loads a BioSemi BDF file, applies filtering, and returns the MNE Raw object."""
+#    raw = mne.io.read_raw_bdf(file_path, preload=True, verbose=False)
 
-def load_eeg_file(file_path: str, l_freq: float = 1.0, h_freq: float = 40.0):
-    """Loads a BioSemi BDF file, applies filtering, and returns the MNE Raw object."""
+#    try:
+#        events = mne.find_events(raw, shortest_event=1, verbose=False)
+#        events[:, 2] &= (2**16 - 1)
+#    except ValueError:
+#        pass
+
+#    raw.pick("eeg")
+#    raw.set_eeg_reference("average", projection=False, verbose=False)
+#    raw = filter_raw(raw)
+#    return raw
+def read_eeg_file(file_path: str):
+    """Step 1: opens a BDF recording and keeps only the EEG channels."""
     raw = mne.io.read_raw_bdf(file_path, preload=True, verbose=False)
-
-    try:
-        events = mne.find_events(raw, shortest_event=1, verbose=False)
-        events[:, 2] &= (2**16 - 1)
-    except ValueError:
-        pass
-
     raw.pick("eeg")
-    raw.set_eeg_reference("average", projection=False, verbose=False)
-    raw.filter(l_freq=l_freq, h_freq=h_freq, verbose=False)
     return raw
 
+
+def clean_eeg(raw):
+    """Step 2: average reference and band-pass filter. Returns a new Raw."""
+    raw = raw.copy()
+    raw.set_eeg_reference("average", projection=False, verbose=False)
+    raw.filter(l_freq=1.0, h_freq=40.0, verbose=False)
+    return raw
+
+
+def load_eeg_file(file_path: str):
+    """Reads and cleans a recording, without artifacts."""
+    return clean_eeg(read_eeg_file(file_path))
 
 def generate_synthetic_eeg(
     duration: float = 10.0,
@@ -58,10 +74,12 @@ class EEGSimulator:
 
         self.sfreq = float(self.raw.info["sfreq"])
         self.ch_names = list(self.raw.ch_names)
-        self.data, self.times = self.raw.get_data(return_times=True)
+        data, times = self.raw.get_data(return_times=True)
+        self.data: np.ndarray = np.asarray(data)
+        self.times: np.ndarray = np.asarray(times)
         self.chunk_duration = chunk_duration
         self.chunk_samples = max(1, int(self.sfreq * chunk_duration))
-        self.cursor = 0
+        self.cursor = 0       
 
     def reset(self):
         """Resets the stream pointer back to the start."""
@@ -93,7 +111,7 @@ class EEGSimulator:
         while True:
             loop_start = time.perf_counter()
             t_chunk, d_chunk = self.get_next_chunk()
-            if d_chunk is None:
+            if t_chunk is None or d_chunk is None:
                 break
 
             yield t_chunk, d_chunk
