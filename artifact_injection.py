@@ -4,8 +4,9 @@ import numpy as np
 
 def _to_raw(data, raw):
     """Builds a new Raw object, so the original recording is unchanged."""
-    return mne.io.RawArray(data, raw.info.copy(), verbose=False)
-
+    new_raw = mne.io.RawArray(data, raw.info.copy(), verbose=False)
+    new_raw.set_annotations(raw.annotations)
+    return new_raw
 
 def inject_blinks(raw, weights, n_blinks=10, amplitude=150e-6,
                   duration=0.3, seed=42):
@@ -56,3 +57,11 @@ def inject_bad_channel(raw, ch_name, start, end, kind="dead",
     truth = [{"type": kind, "channel": ch_name,
               "start": a / sfreq, "end": b / sfreq}]
     return _to_raw(data, raw), truth
+
+def add_test_artifacts(raw):
+    """Step 1.5: adds blinks, a dead channel and a noisy channel."""
+    weights = {"AFp1": 1.0, "AFp2": 1.0, "F7": 0.6, "F3": 0.6}
+    raw, blinks = inject_blinks(raw, weights, n_blinks=100)
+    raw, dead = inject_bad_channel(raw, "F7", 10, 15, kind="dead")
+    raw, noisy = inject_bad_channel(raw, "F3", 20, 25, kind="noisy")
+    return raw, blinks + dead + noisy

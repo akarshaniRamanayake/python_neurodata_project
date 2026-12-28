@@ -16,6 +16,8 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 from simulator import EEGSimulator, generate_synthetic_eeg, load_eeg_file
+from artifact_injection import add_test_artifacts
+from simulator import clean_eeg, read_eeg_file
 
 DEFAULT_BDF = "EEG/sub-1_ses-0imagery_task-imagery_run-0_eeg.bdf"
 
@@ -131,6 +133,12 @@ class MainWindow(QMainWindow):
         controls.addStretch()
         main_layout.addLayout(controls)
 
+        
+        self.speed_label2 = QLabel("TESTE")
+        controls.addWidget(self.speed_label2)
+        controls.addStretch()
+        main_layout.addLayout(controls)
+
         # Metrics bar
         metrics = QHBoxLayout()
         self.status_label = QLabel("Status: Ready")
@@ -151,7 +159,9 @@ class MainWindow(QMainWindow):
         try:
             self.status_label.setText("Status: Loading BDF...")
             QApplication.processEvents()
-            raw = load_eeg_file(DEFAULT_BDF)
+            raw = read_eeg_file(DEFAULT_BDF)
+            raw, self.truth = add_test_artifacts(raw)
+            raw = clean_eeg(raw)
             self._init_simulator(raw, "Loaded BioSemi BDF")
         except Exception as e:
             self.status_label.setText(f"BDF load failed ({e}), using Synthetic")
@@ -217,8 +227,11 @@ class MainWindow(QMainWindow):
             self.status_label.setText("Status: Reset to 0.00 s")
 
     def _on_timer_tick(self):
+        if self.simulator is None:
+            return
+
         t_chunk, d_chunk = self.simulator.get_next_chunk()
-        if d_chunk is None:
+        if t_chunk is None or d_chunk is None:
             self._pause_stream()
             self.status_label.setText("Status: End of Recording")
             return
