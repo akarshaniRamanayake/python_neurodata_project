@@ -2,7 +2,6 @@ import time
 import mne
 import numpy as np
 from scipy.signal import welch
-from preprocess.band_pass_filter import filter_raw
 
 #def load_eeg_file(file_path: str, l_freq: float = 1.0, h_freq: float = 40.0):
 #    """Loads a BioSemi BDF file, applies filtering, and returns the MNE Raw object."""
@@ -29,7 +28,8 @@ def clean_eeg(raw):
     """Step 2: average reference and band-pass filter. Returns a new Raw."""
     raw = raw.copy()
     raw.set_eeg_reference("average", projection=False, verbose=False)
-    return filter_raw(raw)
+    raw.filter(l_freq=1.0, h_freq=40.0, verbose=False)
+    return raw
 
 
 def load_eeg_file(file_path: str):
