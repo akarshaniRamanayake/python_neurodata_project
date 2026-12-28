@@ -3,3 +3,4 @@ pyqt6~=6.12.1
 numpy~=2.2.6
 scipy~=1.15.3
 mne~=1.12.1
+matplotlib~=3.10.9
