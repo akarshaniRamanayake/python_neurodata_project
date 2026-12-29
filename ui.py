@@ -1,11 +1,14 @@
+import random
 import sys
 import numpy as np
+from scipy.signal import welch
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
 from PyQt6.QtCore import QTimer, Qt
 from PyQt6.QtWidgets import (
     QApplication,
     QComboBox,
+    QDoubleSpinBox,
     QFileDialog,
     QHBoxLayout,
     QLabel,
@@ -20,12 +23,185 @@ from artifact_injection import add_test_artifacts
 from simulator import clean_eeg, read_eeg_file
 
 DEFAULT_BDF = "EEG/sub-1_ses-0imagery_task-imagery_run-0_eeg.bdf"
+NUM_DISPLAY_CHANNELS = 4
+
+# NumPy < 2.0 compatibility
+_trapz = getattr(np, "trapezoid", np.trapz)
+
+
+class TaskSimulatorWindow(QWidget):
+    """Popup window alternating between a 1s fixation cross and a 2s load-adaptive math task."""
+
+    def __init__(self, get_load_state):
+        super().__init__()
+        self.get_load_state = get_load_state
+        self.setWindowTitle("Task Simulator")
+        self.resize(480, 320)
+
+        layout = QVBoxLayout(self)
+
+        self.phase_label = QLabel("Fixation")
+        self.phase_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.phase_label.setStyleSheet("font-size: 14px; color: #6B7280;")
+        layout.addWidget(self.phase_label)
+
+        self.stimulus_label = QLabel("+")
+        self.stimulus_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.stimulus_label.setStyleSheet("font-size: 72px; font-weight: bold;")
+        layout.addWidget(self.stimulus_label, stretch=1)
+
+        self.load_state_label = QLabel("")
+        self.load_state_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.load_state_label.setStyleSheet("font-size: 12px; color: #6B7280;")
+        layout.addWidget(self.load_state_label)
+
+        self.phase_timer = QTimer(self)
+        self.phase_timer.setSingleShot(True)
+        self.phase_timer.timeout.connect(self._advance_phase)
+
+        self._showing_fixation = False
+        self._show_fixation()
+
+    def _show_fixation(self):
+        self._showing_fixation = True
+        self.phase_label.setText("Fixation")
+        self.stimulus_label.setText("+")
+        self.stimulus_label.setStyleSheet("font-size: 72px; font-weight: bold;")
+        self.load_state_label.setText(f"Current load: {self.get_load_state().upper()}")
+        self.phase_timer.start(1000)  # 1 second
+
+    def _show_task(self):
+        self._showing_fixation = False
+        state = self.get_load_state()
+        self.load_state_label.setText(f"Current load: {state.upper()}")
+
+        if state == "low":
+            base = random.randint(2, 5)
+            exp = random.randint(2, 3)
+            self.phase_label.setText("Exponent Task (Low Load)")
+            self.stimulus_label.setText(f"{base}<sup>{exp}</sup>")
+            self.stimulus_label.setStyleSheet("font-size: 64px; font-weight: bold;")
+        elif state == "high":
+            a = random.randint(2, 9)
+            b = random.randint(2, 9)
+            self.phase_label.setText("Multiplication Task (High Load)")
+            self.stimulus_label.setText(f"{a} × {b}")
+            self.stimulus_label.setStyleSheet("font-size: 64px; font-weight: bold;")
+        else:
+            self.phase_label.setText("Waiting for Baseline Calibration")
+            self.stimulus_label.setText("Calibrating...")
+            self.stimulus_label.setStyleSheet("font-size: 32px; font-weight: bold; color: #F59E0B;")
+
+        self.phase_timer.start(2000)  # 2 seconds
+
+    def _advance_phase(self):
+        if self._showing_fixation:
+            self._show_task()
+        else:
+            self._show_fixation()
+
+    def closeEvent(self, event):
+        self.phase_timer.stop()
+        super().closeEvent(event)
+
+
+class CognitiveLoadMonitor:
+    """Computes a smoothed, baseline-normalized Frontal Theta / Parietal Alpha index."""
+
+    def __init__(
+        self,
+        ch_names: list[str],
+        sfreq: float,
+        window_sec: float = 3.0,
+        alpha_ema: float = 0.25,
+        z_threshold: float = 1.0,
+        baseline_start: float = 0.0,
+        baseline_end: float = 15.0,
+    ):
+        self.ch_names = ch_names
+        self.sfreq = sfreq
+        self.window_samples = int(window_sec * sfreq)
+        self.alpha_ema = alpha_ema
+        self.z_threshold = z_threshold
+        self.baseline_start = baseline_start
+        self.baseline_end = baseline_end
+
+        frontal_names = {"F3", "F4", "Cz", "Fz"}
+        parietal_names = {"Pz", "P3", "P4", "P7", "P8", "O1", "Oz", "O2"}
+        self.frontal_idx = [i for i, ch in enumerate(ch_names) if ch in frontal_names]
+        self.parietal_idx = [i for i, ch in enumerate(ch_names) if ch in parietal_names]
+
+        # Fallback if a synthetic/custom recording uses generic channel names
+        if not self.frontal_idx or not self.parietal_idx:
+            n_ch = len(ch_names)
+            mid = max(1, n_ch // 2)
+            self.frontal_idx = list(range(mid))
+            self.parietal_idx = list(range(mid, n_ch)) or list(range(n_ch))
+
+        self.reset()
+
+    def set_baseline_window(self, start_sec: float, end_sec: float):
+        self.baseline_start = start_sec
+        self.baseline_end = max(start_sec + 1.0, end_sec)
+        self.reset_calibration()
+
+    def reset_calibration(self):
+        self.baseline_samples: list[float] = []
+        self.base_mean: float | None = None
+        self.base_std: float | None = None
+        self.is_calibrated = False
+
+    def reset(self):
+        self.buffer = np.zeros((len(self.ch_names), self.window_samples))
+        self.smoothed_score: float | None = None
+        self.reset_calibration()
+
+    def _band_power(self, data_2d: np.ndarray, low: float, high: float) -> float:
+        nperseg = min(self.window_samples, int(2.0 * self.sfreq))
+        freqs, psd = welch(data_2d, fs=self.sfreq, nperseg=nperseg, axis=1)
+        mask = (freqs >= low) & (freqs <= high)
+        return float(np.mean(_trapz(psd[:, mask], freqs[mask], axis=1)))
+
+    def update(self, chunk: np.ndarray, current_time: float) -> tuple[float, float | None, str]:
+        n_new = chunk.shape[1]
+        if n_new >= self.window_samples:
+            self.buffer = chunk[:, -self.window_samples :]
+        else:
+            self.buffer = np.roll(self.buffer, -n_new, axis=1)
+            self.buffer[:, -n_new:] = chunk
+
+        theta = self._band_power(self.buffer[self.frontal_idx], 4.0, 8.0)
+        alpha = self._band_power(self.buffer[self.parietal_idx], 8.0, 12.0)
+        raw_cli = float(np.log((theta + 1e-12) / (alpha + 1e-12)))
+
+        if self.smoothed_score is None:
+            self.smoothed_score = raw_cli
+        else:
+            self.smoothed_score = (
+                self.alpha_ema * raw_cli + (1.0 - self.alpha_ema) * self.smoothed_score
+            )
+
+        # Collect baseline samples while inside the chosen timeframe
+        if not self.is_calibrated:
+            if self.baseline_start <= current_time <= self.baseline_end:
+                self.baseline_samples.append(self.smoothed_score)
+                return self.smoothed_score, None, "calibration"
+            elif current_time > self.baseline_end and len(self.baseline_samples) >= 2:
+                self.base_mean = float(np.mean(self.baseline_samples))
+                self.base_std = max(float(np.std(self.baseline_samples)), 1e-6)
+                self.is_calibrated = True
+            else:
+                return self.smoothed_score, None, "calibration"
+
+        z = (self.smoothed_score - self.base_mean) / self.base_std
+        state = "high" if z > self.z_threshold else "low"
+        return self.smoothed_score, z, state
 
 
 class EEGCanvas(FigureCanvas):
     """Matplotlib canvas embedded inside PyQt6 for rolling EEG waveforms."""
 
-    def __init__(self, n_channels: int = 4, window_sec: float = 5.0, sfreq: float = 256.0):
+    def __init__(self, n_channels: int = NUM_DISPLAY_CHANNELS, window_sec: float = 5.0, sfreq: float = 256.0):
         self.fig = Figure(figsize=(9, 5), dpi=100)
         super().__init__(self.fig)
         self.ax = self.fig.add_subplot(111)
@@ -53,7 +229,7 @@ class EEGCanvas(FigureCanvas):
         self.ax.set_yticklabels(ch_names)
         self.ax.set_ylim(-offset_step, self.n_channels * offset_step)
         self.ax.set_xlabel("Time relative to now (s)")
-        self.ax.set_title("Live EEG Stream (First 4 Channels)")
+        self.ax.set_title("Live EEG Stream (Selected Channels)")
         self.ax.grid(True, alpha=0.3)
         self.fig.tight_layout()
         self.draw()
@@ -79,10 +255,14 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Motor Imagery EEG Simulator (PyQt6)")
-        self.resize(1000, 680)
+        self.resize(1020, 760)
 
         self.chunk_duration = 0.25  # 250 ms updates for smooth GUI rendering
         self.simulator = None
+        self.load_monitor: CognitiveLoadMonitor | None = None
+        self.current_load_state = "calibration"
+        self.task_window: TaskSimulatorWindow | None = None
+        self.selected_indices = list(range(NUM_DISPLAY_CHANNELS))
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._on_timer_tick)
 
@@ -133,11 +313,58 @@ class MainWindow(QMainWindow):
         controls.addStretch()
         main_layout.addLayout(controls)
 
-        
-        self.speed_label2 = QLabel("TESTE")
-        controls.addWidget(self.speed_label2)
-        controls.addStretch()
-        main_layout.addLayout(controls)
+        # Channel selector bar
+        channels_bar = QHBoxLayout()
+        channels_bar.addWidget(QLabel("Display Channels:"))
+        self.ch_combos: list[QComboBox] = []
+        for i in range(NUM_DISPLAY_CHANNELS):
+            channels_bar.addWidget(QLabel(f"Slot {i + 1}:"))
+            combo = QComboBox()
+            combo.setMinimumWidth(90)
+            combo.currentIndexChanged.connect(self._on_channel_selection_changed)
+            channels_bar.addWidget(combo)
+            self.ch_combos.append(combo)
+        channels_bar.addStretch()
+        main_layout.addLayout(channels_bar)
+
+        # Baseline timeframe & Cognitive Load indicator bar
+        baseline_bar = QHBoxLayout()
+        baseline_bar.addWidget(QLabel("Baseline Start (s):"))
+        self.base_start_spin = QDoubleSpinBox()
+        self.base_start_spin.setRange(0.0, 3600.0)
+        self.base_start_spin.setSingleStep(1.0)
+        self.base_start_spin.setValue(0.0)
+        self.base_start_spin.valueChanged.connect(self._on_baseline_range_changed)
+        baseline_bar.addWidget(self.base_start_spin)
+
+        baseline_bar.addWidget(QLabel("End (s):"))
+        self.base_end_spin = QDoubleSpinBox()
+        self.base_end_spin.setRange(1.0, 3600.0)
+        self.base_end_spin.setSingleStep(1.0)
+        self.base_end_spin.setValue(15.0)
+        self.base_end_spin.valueChanged.connect(self._on_baseline_range_changed)
+        baseline_bar.addWidget(self.base_end_spin)
+
+        self.recal_btn = QPushButton("Reset Calibration")
+        self.recal_btn.clicked.connect(self._reset_calibration)
+        baseline_bar.addWidget(self.recal_btn)
+
+        baseline_bar.addStretch()
+
+        # Load indicator with "task simulator" button directly underneath
+        load_col = QVBoxLayout()
+        self.load_indicator = QLabel("CALIBRATION")
+        self.load_indicator.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.load_indicator.setMinimumWidth(190)
+        self._set_load_indicator("calibration", None)
+        load_col.addWidget(self.load_indicator)
+
+        self.task_sim_btn = QPushButton("task simulator")
+        self.task_sim_btn.clicked.connect(self._open_task_simulator)
+        load_col.addWidget(self.task_sim_btn)
+
+        baseline_bar.addLayout(load_col)
+        main_layout.addLayout(baseline_bar)
 
         # Metrics bar
         metrics = QHBoxLayout()
@@ -152,8 +379,75 @@ class MainWindow(QMainWindow):
         main_layout.addLayout(metrics)
 
         # Waveform canvas
-        self.canvas = EEGCanvas(n_channels=4, window_sec=5.0, sfreq=256.0)
+        self.canvas = EEGCanvas(n_channels=NUM_DISPLAY_CHANNELS, window_sec=5.0, sfreq=256.0)
         main_layout.addWidget(self.canvas)
+
+    def _open_task_simulator(self):
+        if self.task_window is None or not self.task_window.isVisible():
+            self.task_window = TaskSimulatorWindow(get_load_state=lambda: self.current_load_state)
+            self.task_window.show()
+        else:
+            self.task_window.raise_()
+            self.task_window.activateWindow()
+
+    def _set_load_indicator(self, state: str, z_score: float | None):
+        self.current_load_state = state
+        styles = {
+            "calibration": ("CALIBRATION", "#F59E0B", "#1F2937"),  # Amber
+            "low": ("LOW LOAD", "#16A34A", "#FFFFFF"),             # Green
+            "high": ("HIGH LOAD", "#DC2626", "#FFFFFF"),           # Red
+        }
+        label, bg, fg = styles.get(state, styles["calibration"])
+        text = f"{label} (z={z_score:+.2f})" if z_score is not None else label
+        self.load_indicator.setText(text)
+        self.load_indicator.setStyleSheet(
+            f"background-color: {bg}; color: {fg}; font-weight: bold; "
+            f"padding: 6px 12px; border-radius: 6px;"
+        )
+
+    def _on_baseline_range_changed(self):
+        start_sec = self.base_start_spin.value()
+        end_sec = self.base_end_spin.value()
+        if end_sec <= start_sec:
+            end_sec = start_sec + 1.0
+            self.base_end_spin.blockSignals(True)
+            self.base_end_spin.setValue(end_sec)
+            self.base_end_spin.blockSignals(False)
+
+        if self.load_monitor:
+            self.load_monitor.set_baseline_window(start_sec, end_sec)
+        self._set_load_indicator("calibration", None)
+
+    def _reset_calibration(self):
+        if self.load_monitor:
+            self.load_monitor.reset_calibration()
+        self._set_load_indicator("calibration", None)
+
+    def _populate_channel_selectors(self, ch_names: list[str]):
+        n_total = len(ch_names)
+        self.selected_indices = []
+
+        for i, combo in enumerate(self.ch_combos):
+            combo.blockSignals(True)
+            combo.clear()
+            combo.addItems(ch_names)
+            default_idx = min(i, n_total - 1) if n_total > 0 else 0
+            combo.setCurrentIndex(default_idx)
+            combo.blockSignals(False)
+            self.selected_indices.append(default_idx)
+
+    def _get_selected_channel_names(self) -> list[str]:
+        if not self.simulator:
+            return [f"Ch {i + 1}" for i in range(NUM_DISPLAY_CHANNELS)]
+        return [self.simulator.ch_names[idx] for idx in self.selected_indices]
+
+    def _on_channel_selection_changed(self):
+        if not self.simulator:
+            return
+        self.selected_indices = [
+            combo.currentIndex() for combo in self.ch_combos if combo.currentIndex() >= 0
+        ]
+        self.canvas._init_plot(self._get_selected_channel_names())
 
     def _load_default_data(self):
         try:
@@ -171,11 +465,18 @@ class MainWindow(QMainWindow):
     def _init_simulator(self, raw, status_msg: str):
         self._pause_stream()
         self.simulator = EEGSimulator(raw=raw, chunk_duration=self.chunk_duration)
-        display_channels = self.simulator.ch_names[:4]
+        self.load_monitor = CognitiveLoadMonitor(
+            ch_names=self.simulator.ch_names,
+            sfreq=self.simulator.sfreq,
+            baseline_start=self.base_start_spin.value(),
+            baseline_end=self.base_end_spin.value(),
+        )
+        self._populate_channel_selectors(self.simulator.ch_names)
         self.canvas.sfreq = self.simulator.sfreq
         self.canvas.window_samples = int(5.0 * self.simulator.sfreq)
-        self.canvas._init_plot(display_channels)
+        self.canvas._init_plot(self._get_selected_channel_names())
         self.time_label.setText("Time: 0.00 s")
+        self._set_load_indicator("calibration", None)
         self.status_label.setText(f"Status: {status_msg} ({self.simulator.sfreq:.0f} Hz)")
 
     def _on_source_changed(self, text: str):
@@ -220,10 +521,13 @@ class MainWindow(QMainWindow):
         self._pause_stream()
         if self.simulator:
             self.simulator.reset()
-            self.canvas._init_plot(self.simulator.ch_names[:4])
+            if self.load_monitor:
+                self.load_monitor.reset()
+            self.canvas._init_plot(self._get_selected_channel_names())
             self.time_label.setText("Time: 0.00 s")
             self.mu_label.setText("Mu (8–12 Hz): 0.00 µV²/Hz")
             self.beta_label.setText("Beta (13–30 Hz): 0.00 µV²/Hz")
+            self._set_load_indicator("calibration", None)
             self.status_label.setText("Status: Reset to 0.00 s")
 
     def _on_timer_tick(self):
@@ -236,11 +540,17 @@ class MainWindow(QMainWindow):
             self.status_label.setText("Status: End of Recording")
             return
 
-        self.canvas.update_data(d_chunk)
+        current_time = float(t_chunk[-1])
+        selected_chunk = d_chunk[self.selected_indices, :]
+        self.canvas.update_data(selected_chunk)
         mu_pwr = self.simulator.compute_band_power(d_chunk, 8.0, 12.0)
         beta_pwr = self.simulator.compute_band_power(d_chunk, 13.0, 30.0)
 
-        self.time_label.setText(f"Time: {t_chunk[-1]:.2f} s")
+        if self.load_monitor:
+            _, z_score, state = self.load_monitor.update(d_chunk, current_time)
+            self._set_load_indicator(state, z_score)
+
+        self.time_label.setText(f"Time: {current_time:.2f} s")
         self.mu_label.setText(f"Mu (8–12 Hz): {mu_pwr:.2f} µV²/Hz")
         self.beta_label.setText(f"Beta (13–30 Hz): {beta_pwr:.2f} µV²/Hz")
 
