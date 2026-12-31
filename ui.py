@@ -18,15 +18,16 @@ from PyQt6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from simulator import EEGSimulator, generate_synthetic_eeg, load_eeg_file
+from simulator import EEGSimulator, generate_synthetic_eeg
 from artifact_injection import add_test_artifacts
-from simulator import clean_eeg, read_eeg_file
+from simulator import read_eeg_file
+from live_pipeline import LivePipeline
 
 DEFAULT_BDF = "EEG/sub-1_ses-0imagery_task-imagery_run-0_eeg.bdf"
 NUM_DISPLAY_CHANNELS = 4
 
-# NumPy < 2.0 compatibility
-_trapz = getattr(np, "trapezoid", np.trapz)
+# np.trapezoid is NumPy 2.0+, np.trapz is older NumPy (removed in NumPy 2.4)
+_trapz = getattr(np, "trapezoid", None) or getattr(np, "trapz")
 
 
 class TaskSimulatorWindow(QWidget):
@@ -162,7 +163,11 @@ class CognitiveLoadMonitor:
         mask = (freqs >= low) & (freqs <= high)
         return float(np.mean(_trapz(psd[:, mask], freqs[mask], axis=1)))
 
-    def update(self, chunk: np.ndarray, current_time: float) -> tuple[float, float | None, str]:
+    def update(self, chunk: np.ndarray, current_time: float,
+               good: np.ndarray | None = None) -> tuple[float, float | None, str]:
+        """good: optional mask of channels that are OK right now (from the live
+        artifact detector). Flagged channels are left out of the index, so a
+        noisy electrode is not mistaken for high mental load."""
         n_new = chunk.shape[1]
         if n_new >= self.window_samples:
             self.buffer = chunk[:, -self.window_samples :]
@@ -170,8 +175,12 @@ class CognitiveLoadMonitor:
             self.buffer = np.roll(self.buffer, -n_new, axis=1)
             self.buffer[:, -n_new:] = chunk
 
-        theta = self._band_power(self.buffer[self.frontal_idx], 4.0, 8.0)
-        alpha = self._band_power(self.buffer[self.parietal_idx], 8.0, 12.0)
+        frontal, parietal = self.frontal_idx, self.parietal_idx
+        if good is not None:
+            frontal = [i for i in frontal if good[i]] or frontal
+            parietal = [i for i in parietal if good[i]] or parietal
+        theta = self._band_power(self.buffer[frontal], 4.0, 8.0)
+        alpha = self._band_power(self.buffer[parietal], 8.0, 12.0)
         raw_cli = float(np.log((theta + 1e-12) / (alpha + 1e-12)))
 
         if self.smoothed_score is None:
@@ -259,6 +268,7 @@ class MainWindow(QMainWindow):
 
         self.chunk_duration = 0.25  # 250 ms updates for smooth GUI rendering
         self.simulator = None
+        self.pipeline: LivePipeline | None = None  # live filter + artifact checks
         self.load_monitor: CognitiveLoadMonitor | None = None
         self.current_load_state = "calibration"
         self.task_window: TaskSimulatorWindow | None = None
@@ -372,10 +382,17 @@ class MainWindow(QMainWindow):
         self.time_label = QLabel("Time: 0.00 s")
         self.mu_label = QLabel("Mu (8–12 Hz): 0.00 µV²/Hz")
         self.beta_label = QLabel("Beta (13–30 Hz): 0.00 µV²/Hz")
+        self.artifact_label = QLabel("Artifacts: calibrating")
+        self.blink_count = 0
 
         for lbl in (self.status_label, self.time_label, self.mu_label, self.beta_label):
             lbl.setStyleSheet("font-weight: bold; padding: 6px;")
             metrics.addWidget(lbl)
+        self.artifact_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.artifact_label.setMinimumWidth(260)
+        self.artifact_label.setMaximumHeight(34)
+        metrics.addWidget(self.artifact_label)
+        self._set_artifact_indicator(None)
         main_layout.addLayout(metrics)
 
         # Waveform canvas
@@ -405,6 +422,23 @@ class MainWindow(QMainWindow):
             f"padding: 6px 12px; border-radius: 6px;"
         )
 
+    def _set_artifact_indicator(self, status: dict | None):
+        """Shows the live artifact check: calibrating, OK, blink or bad channels."""
+        if status is None or not status["ready"]:
+            text, bg, fg = "Artifacts: calibrating", "#F59E0B", "#1F2937"
+        elif status["bad"]:
+            bad = ", ".join(f"{ch} ({kind})" for ch, kind in status["bad"].items())
+            text, bg, fg = f"Bad channel: {bad}", "#DC2626", "#FFFFFF"
+        elif status["blink"]:
+            text, bg, fg = f"BLINK  (blinks: {self.blink_count})", "#2563EB", "#FFFFFF"
+        else:
+            text, bg, fg = f"Signal OK  (blinks: {self.blink_count})", "#16A34A", "#FFFFFF"
+        self.artifact_label.setText(text)
+        self.artifact_label.setStyleSheet(
+            f"background-color: {bg}; color: {fg}; font-weight: bold; "
+            f"padding: 6px 12px; border-radius: 6px;"
+        )
+
     def _on_baseline_range_changed(self):
         start_sec = self.base_start_spin.value()
         end_sec = self.base_end_spin.value()
@@ -416,6 +450,9 @@ class MainWindow(QMainWindow):
 
         if self.load_monitor:
             self.load_monitor.set_baseline_window(start_sec, end_sec)
+        if self.pipeline:
+            self.pipeline.set_rest_window(start_sec, end_sec)
+            self._set_artifact_indicator(None)
         self._set_load_indicator("calibration", None)
 
     def _reset_calibration(self):
@@ -455,7 +492,8 @@ class MainWindow(QMainWindow):
             QApplication.processEvents()
             raw = read_eeg_file(DEFAULT_BDF)
             raw, self.truth = add_test_artifacts(raw)
-            raw = clean_eeg(raw)
+            # No offline filtering here: LivePipeline filters each chunk as it
+            # arrives, using only past samples.
             self._init_simulator(raw, "Loaded BioSemi BDF")
         except Exception as e:
             self.status_label.setText(f"BDF load failed ({e}), using Synthetic")
@@ -465,6 +503,14 @@ class MainWindow(QMainWindow):
     def _init_simulator(self, raw, status_msg: str):
         self._pause_stream()
         self.simulator = EEGSimulator(raw=raw, chunk_duration=self.chunk_duration)
+        self.pipeline = LivePipeline(
+            self.simulator.ch_names,
+            self.simulator.sfreq,
+            rest_start=self.base_start_spin.value(),
+            rest_end=self.base_end_spin.value(),
+        )
+        self.blink_count = 0
+        self._set_artifact_indicator(None)
         self.load_monitor = CognitiveLoadMonitor(
             ch_names=self.simulator.ch_names,
             sfreq=self.simulator.sfreq,
@@ -491,7 +537,7 @@ class MainWindow(QMainWindow):
             self, "Open BioSemi BDF File", "EEG", "BDF Files (*.bdf);;All Files (*)"
         )
         if file_path:
-            raw = load_eeg_file(file_path)
+            raw = read_eeg_file(file_path)  # filtered live by LivePipeline
             self._init_simulator(raw, f"Loaded {file_path.split('/')[-1]}")
 
     def _update_timer_interval(self):
@@ -521,6 +567,10 @@ class MainWindow(QMainWindow):
         self._pause_stream()
         if self.simulator:
             self.simulator.reset()
+            if self.pipeline:
+                self.pipeline.reset()
+                self.blink_count = 0
+                self._set_artifact_indicator(None)
             if self.load_monitor:
                 self.load_monitor.reset()
             self.canvas._init_plot(self._get_selected_channel_names())
@@ -541,13 +591,19 @@ class MainWindow(QMainWindow):
             return
 
         current_time = float(t_chunk[-1])
+        # Tasks 2 and 4: causal filter, resting baseline, artifact checks and
+        # average reference, all on this chunk only.
+        d_chunk, artifact_status = self.pipeline.process(t_chunk, d_chunk)
+        self.blink_count += sum(e["type"] == "blink" for e in artifact_status["new_events"])
+        self._set_artifact_indicator(artifact_status)
         selected_chunk = d_chunk[self.selected_indices, :]
         self.canvas.update_data(selected_chunk)
         mu_pwr = self.simulator.compute_band_power(d_chunk, 8.0, 12.0)
         beta_pwr = self.simulator.compute_band_power(d_chunk, 13.0, 30.0)
 
         if self.load_monitor:
-            _, z_score, state = self.load_monitor.update(d_chunk, current_time)
+            good = self.pipeline.recently_good() if artifact_status["ready"] else None
+            _, z_score, state = self.load_monitor.update(d_chunk, current_time, good)
             self._set_load_indicator(state, z_score)
 
         self.time_label.setText(f"Time: {current_time:.2f} s")

@@ -17,10 +17,18 @@ from scipy.signal import welch
 #    raw.set_eeg_reference("average", projection=False, verbose=False)
 #    raw = filter_raw(raw)
 #    return raw
-def read_eeg_file(file_path: str):
-    """Step 1: opens a BDF recording and keeps only the EEG channels."""
+def read_eeg_file(file_path: str, keep_eog: bool = False):
+    """Step 1: opens a BDF recording and keeps only the EEG channels.
+
+    Eye (VEOG, HEOG) and heart (ECG) channels are often stored as EEG, so they
+    are relabelled first; otherwise they get mixed into the average reference.
+    keep_eog=True keeps those channels (useful for checking real blinks).
+    """
+    from live_preprocessing import fix_channel_types
     raw = mne.io.read_raw_bdf(file_path, preload=True, verbose=False)
-    raw.pick("eeg")
+    fix_channel_types(raw)
+    if not keep_eog:
+        raw.pick("eeg")
     return raw
 
 
